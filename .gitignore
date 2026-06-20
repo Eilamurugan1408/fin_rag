@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.vscode/
+chroma_db/
+*.sqlite3
+tmp
+docs
+data

@@ -1,4 +1,7 @@
 import type { Company, DocumentRecord, IngestionJob } from "./types";
+import type {
+  CalculationRequest, CalculationResult, FinancialComparisonRequest, FinancialComparisonResult,
+} from "./financials";
 
 export const BACKEND_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -93,4 +96,25 @@ export async function getIngestionJobs(): Promise<IngestionJob[]> {
 export async function retryIngestionJob(id: string): Promise<void> {
   const response = await fetch(`${BACKEND_URL}/api/v1/ingest/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
   if (!response.ok) throw new Error("Could not retry the ingestion job.");
+}
+
+async function requestFinancials<Result>(path: string, payload: CalculationRequest | FinancialComparisonRequest): Promise<Result> {
+  const response = await fetch(`${BACKEND_URL}/api/v1/financials/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(typeof data.detail === "string" ? data.detail : "Check the ticker and fiscal period.");
+  }
+  return data;
+}
+
+export function calculateFinancials(payload: CalculationRequest): Promise<CalculationResult> {
+  return requestFinancials("calculate", payload);
+}
+
+export function compareFinancials(payload: FinancialComparisonRequest): Promise<FinancialComparisonResult> {
+  return requestFinancials("compare", payload);
 }

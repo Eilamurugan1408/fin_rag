@@ -7,10 +7,13 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, HTTPException, Query, File, UploadFile, Form
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import AliasChoices, BaseModel, Field
+from requests import RequestException
 
 from finsight.database.connection import get_db_connection
 from finsight.database.keyword_index import get_published_keyword_chunk
 from finsight.database import models
+from finsight.financials import Calculation, CalculationUnavailable, CompanyPeriod, Comparison, calculate, compare_companies
+from finsight.ingestion.edgar_client import SECRequestError
 from finsight.ingestion import jobs
 from finsight.query.engine import query_rag_engine, query_rag_engine_stream
 from finsight.query.generator import format_source_label
@@ -37,11 +40,49 @@ class QueryRequest(BaseModel):
     fiscal_quarter: Optional[int] = Field(None, ge=1, le=4, validation_alias=AliasChoices("fiscal_quarter", "quarter"))
     n_results: int = Field(8, description="Number of source chunks to retrieve")
 
+
+class FiscalSelection(BaseModel):
+    ticker: str = Field(min_length=1, max_length=20)
+    fiscal_year: int = Field(ge=1900, le=9998)
+    fiscal_quarter: Optional[int] = Field(None, ge=1, le=4)
+
+
+class CalculationRequest(FiscalSelection):
+    calculation: Calculation
+    comparison: Comparison = "yoy"
+
+
+class CompanyComparisonRequest(BaseModel):
+    companies: tuple[FiscalSelection, FiscalSelection]
+    calculation: Calculation
+    comparison: Comparison = "yoy"
+
 # --- API Endpoints ---
 
 @router.get("/health")
 def health_check():
     return {"status": "healthy", "service": "FinSight AI"}
+
+
+@router.post("/api/v1/financials/calculate")
+def calculate_financials(request: CalculationRequest):
+    try:
+        return calculate(**request.model_dump())
+    except CalculationUnavailable as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (SECRequestError, RequestException, RuntimeError) as exc:
+        logger.warning("Unable to load SEC XBRL data for %s: %s", request.ticker, exc)
+        raise HTTPException(status_code=502, detail="Unable to retrieve SEC XBRL data.") from exc
+
+
+@router.post("/api/v1/financials/compare")
+def compare_financials(request: CompanyComparisonRequest):
+    first, second = request.companies
+    companies = CompanyPeriod(**first.model_dump()), CompanyPeriod(**second.model_dump())
+    try:
+        return compare_companies(companies, request.calculation, request.comparison)
+    except CalculationUnavailable as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 @router.post("/api/v1/ingest")
 def trigger_ingest(request: IngestRequest):

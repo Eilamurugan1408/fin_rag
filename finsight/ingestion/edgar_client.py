@@ -3,6 +3,7 @@ import time
 import requests
 import json
 import logging
+from decimal import Decimal
 from pathlib import Path
 from typing import Dict, Any, Iterator
 from urllib.parse import quote
@@ -145,6 +146,28 @@ def fetch_submissions(cik: str) -> Dict[str, Any]:
     resp = _sec_request(url)
     return resp.json()
 
+
+def fetch_company_facts(cik: str) -> Dict[str, Any]:
+    """Cache the SEC's reported facts and preserve JSON decimal precision."""
+    cik = str(int(cik)).zfill(10)
+    path = RAW_CACHE_DIR / f"xbrl-{cik}.json"
+    try:
+        if time.time() - path.stat().st_mtime < 3600:
+            return json.loads(path.read_bytes(), parse_float=Decimal)
+    except (OSError, ValueError):
+        pass
+
+    response = _sec_request(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
+    try:
+        facts = json.loads(response.content, parse_float=Decimal)
+    except ValueError as exc:
+        raise SECRequestError("SEC Company Facts returned invalid JSON.") from exc
+    if not isinstance(facts, dict) or not isinstance(facts.get("facts"), dict):
+        raise SECRequestError("SEC Company Facts returned an unexpected response.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_file_atomically(path, response.content)
+    return facts
+
 def _filing_batches(submissions: Dict[str, Any], fiscal_year: int) -> Iterator[Dict[str, Any]]:
     filings = submissions.get("filings", {})
     yield filings.get("recent", {})
@@ -152,6 +175,33 @@ def _filing_batches(submissions: Dict[str, Any], fiscal_year: int) -> Iterator[D
         if archive.get("filingTo", "") and archive["filingTo"] < f"{fiscal_year - 1}-01-01":
             continue
         yield _sec_request(f"https://data.sec.gov/submissions/{archive['name']}").json()
+
+
+def find_filing_reports(cik: str, accessions: set[str], first_fiscal_year: int) -> Dict[str, Dict[str, str]]:
+    """Resolve accession numbers to the SEC report dates and filing URLs."""
+    remaining = set(accessions)
+    reports = {}
+    if not remaining:
+        return reports
+    for batch in _filing_batches(fetch_submissions(cik), first_fiscal_year):
+        for index, accession in enumerate(batch.get("accessionNumber", [])):
+            if accession not in remaining:
+                continue
+            report_dates = batch.get("reportDate", [])
+            report_date = report_dates[index] if index < len(report_dates) else None
+            if not report_date:
+                continue
+            primary = quote(batch["primaryDocument"][index] or f"{accession}-index.htm", safe="")
+            reports[accession] = {
+                "form": batch["form"][index],
+                "report_date": report_date,
+                "filing_date": batch["filingDate"][index],
+                "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/{primary}",
+            }
+            remaining.remove(accession)
+        if not remaining:
+            break
+    return reports
 
 
 def _normalize_fiscal_focus(facts: Dict[str, str]) -> tuple[int | None, str | None]:

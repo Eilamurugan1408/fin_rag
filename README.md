@@ -10,6 +10,7 @@ FinSight AI is a premium, Retrieval-Augmented Generation (RAG) platform that str
 *   **Transcript Upload Support:** Ingest earnings call transcripts in PDF or TXT formats, parsing structure and chunking pages dynamically.
 *   **Recoverable Ingestion:** SEC imports and transcript uploads enter a SQLite job queue. The worker resumes interrupted jobs after a restart and retries failed attempts with a short delay. The dashboard shows job status and lets you retry a failed import.
 *   **Hybrid Retrieval Engine:** Combines dense search in ChromaDB with BM25-ranked keyword matches from a persistent SQLite FTS5 index. Both searches apply ticker, form, and fiscal-period filters before reranking.
+*   **SEC Financial Calculations:** Calculate gross, operating, and net margins or compare reported growth by fiscal period. Each result links to its SEC XBRL inputs and original filings.
 *   **State-of-the-Art Reranking:** Employs a local Cross-Encoder reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`) to re-score candidate chunks, falling back to an elegant Normalized Score Fusion when offline.
 *   **Grounded QA with Citations:** The live model proposes excerpts from numbered passages. FinSight checks the entire quoted sentence and verifies numeric values, units, and fiscal periods before displaying it. Each citation opens the exact indexed excerpt, with its PDF page number when available.
     Re-ingest previously indexed PDFs to recover their page numbers.
@@ -239,6 +240,41 @@ The runner ingests the fixtures into temporary SQLite and Chroma indexes and cal
 The default run reports misses and exits successfully when the evaluation completes. Add `--strict` to exit with status 1 if any scored check misses. Mock mode provides a reproducible pipeline baseline. It currently returns related snippets for unsupported questions with context, so the default fixture set exposes abstention misses in strict mode.
 
 Live numeric answers require a verbatim sentence with explicit units and a reporting period supported by the cited passage and its fiscal metadata. The verifier accepts exact scale conversions such as `$2 billion` and `$2,000 million`, and distinguishes percentages from percentage points. Ambiguous figures, derived calculations, and figures from a conflicting period are omitted. If some claims pass, the API returns those excerpts with a partial-answer note. If none pass, it returns `Insufficient data in index.`
+
+## SEC Financial Calculations
+
+Open **Financial calculations** in the Next.js dashboard or send a request to `POST /api/v1/financials/calculate`. The calculator retrieves SEC Company Facts directly. It works independently of document ingestion and OpenAI.
+
+```json
+{
+  "ticker": "MSFT",
+  "calculation": "revenue_growth",
+  "fiscal_year": 2024,
+  "fiscal_quarter": 2,
+  "comparison": "yoy"
+}
+```
+
+- Margins divide reported gross profit, operating income, or net income by revenue from the same filing and date range.
+- Growth calculates `(current − prior) ÷ prior × 100` for revenue, gross profit, operating income, or net income. Comparisons use the same US GAAP concept and currency. Leave the quarter blank for full-year growth, or use `qoq` to compare with the previous fiscal quarter.
+- When Q4 has no standalone fact, the calculator can subtract the nine months through Q3 from full-year totals if the inputs share the same concept, currency, and fiscal start date.
+- Each input shows its exact reported amount, currency, and covered dates, plus links to its filing accession and SEC XBRL concept. Missing, ambiguous, or incompatible facts and zero denominators return a calculation error.
+
+### Side-by-side SEC comparison
+
+Open **Comparative Analysis → SEC figures** or send a request to `POST /api/v1/financials/compare`. Set a separate fiscal period for the second company when the two fiscal calendars use different labels for the same reporting window.
+
+```json
+{
+  "calculation": "operating_margin",
+  "companies": [
+    {"ticker": "MSFT", "fiscal_year": 2024, "fiscal_quarter": 3},
+    {"ticker": "AAPL", "fiscal_year": 2024, "fiscal_quarter": 2}
+  ]
+}
+```
+
+Each company gets its own result and cited inputs. A percentage-point difference is available when both calculations use the same reported currency, the same period length category, and start and end dates within seven days of each other. Growth compares both the current and prior reporting windows. If a company is missing facts or the reported inputs are incompatible, FinSight shows the available figures with the reason the difference is unavailable.
 
 ---
 

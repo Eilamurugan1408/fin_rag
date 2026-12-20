@@ -4,6 +4,7 @@ import { useState } from "react";
 import { streamQuery } from "@/lib/streamQuery";
 import type { Chunk, Company } from "@/lib/types";
 import { CitationText } from "./CitationText";
+import { FinancialsPanel } from "./FinancialsPanel";
 import { FiscalPeriodFilters } from "./FiscalPeriodFilters";
 import { SourcesPanel } from "./SourcesPanel";
 
@@ -34,6 +35,34 @@ function ResultColumn({ ticker, state }: { ticker: string; state: SideState }) {
 }
 
 export function ComparativePanel({ companies }: { companies: Company[] }) {
+  const [mode, setMode] = useState<"financials" | "documents">("financials");
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap gap-2" role="group" aria-label="Comparison mode">
+        <button
+          type="button"
+          aria-pressed={mode === "financials"}
+          className={`rounded-md px-3 py-2 text-sm ${mode === "financials" ? "bg-indigo-600 text-white" : "bg-white/5"}`}
+          onClick={() => setMode("financials")}
+        >
+          SEC figures
+        </button>
+        <button
+          type="button"
+          aria-pressed={mode === "documents"}
+          className={`rounded-md px-3 py-2 text-sm ${mode === "documents" ? "bg-indigo-600 text-white" : "bg-white/5"}`}
+          onClick={() => setMode("documents")}
+        >
+          Document answers
+        </button>
+      </div>
+      {mode === "financials" ? <FinancialsPanel companies={companies} compare /> : <DocumentComparison companies={companies} />}
+    </div>
+  );
+}
+
+function DocumentComparison({ companies }: { companies: Company[] }) {
   const tickers = companies.map((c) => c.ticker);
 
   const [tickerA, setTickerA] = useState(tickers[0] ?? "");

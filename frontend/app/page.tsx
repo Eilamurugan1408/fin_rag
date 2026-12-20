@@ -7,11 +7,12 @@ import { Header } from "@/components/Header";
 import { IngestSidebar } from "@/components/IngestSidebar";
 import { ChatPanel } from "@/components/ChatPanel";
 import { ComparativePanel } from "@/components/ComparativePanel";
+import { FinancialsPanel } from "@/components/FinancialsPanel";
 
 export default function Home() {
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [companies, setCompanies] = useState<Company[]>([]);
-  const [activeTab, setActiveTab] = useState<"chat" | "comparative">("chat");
+  const [activeTab, setActiveTab] = useState<"chat" | "comparative" | "financials">("chat");
 
   const refresh = useCallback(async () => {
     const [online, comps] = await Promise.all([checkHealth(), getCompanies()]);
@@ -49,7 +50,7 @@ export default function Home() {
       <main className="flex-1 min-w-0 p-6 overflow-y-auto scrollbar-thin">
         <Header />
 
-        <div className="flex gap-1 mb-6 max-w-md text-sm">
+        <div className="flex flex-wrap gap-1 mb-6 max-w-xl text-sm">
           <button
             className={`flex-1 py-2 rounded-md ${activeTab === "chat" ? "bg-indigo-600 text-white" : "bg-white/5 text-[var(--muted)]"}`}
             onClick={() => setActiveTab("chat")}
@@ -62,13 +63,17 @@ export default function Home() {
           >
             ⚖️ Comparative Analysis
           </button>
+          <button
+            className={`flex-1 py-2 rounded-md ${activeTab === "financials" ? "bg-indigo-600 text-white" : "bg-white/5 text-[var(--muted)]"}`}
+            onClick={() => setActiveTab("financials")}
+          >
+            Financial calculations
+          </button>
         </div>
 
-        {activeTab === "chat" ? (
-          <ChatPanel companies={companies} />
-        ) : (
-          <ComparativePanel companies={companies} />
-        )}
+        {activeTab === "chat" && <ChatPanel companies={companies} />}
+        {activeTab === "comparative" && <ComparativePanel companies={companies} />}
+        {activeTab === "financials" && <FinancialsPanel companies={companies} />}
       </main>
     </div>
   );

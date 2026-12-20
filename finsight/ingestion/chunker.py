@@ -26,9 +26,22 @@ def chunk_text(
     chunks = []
     current_paragraphs = []
     current_word_count = 0
-    current_page = 1
-    
-    chunk_idx = 0
+    current_page = 0
+    ticker = ticker.upper()
+    form_type = form_type.upper()
+
+    def emit_chunk():
+        chunk_index = len(chunks)
+        chunks.append({
+            "id": f"{doc_id}_chunk_{chunk_index}",
+            "doc_id": doc_id,
+            "ticker": ticker,
+            "form_type": form_type,
+            "year": year,
+            "chunk_index": chunk_index,
+            "page": current_page,
+            "text": "\n\n".join(current_paragraphs),
+        })
     
     for paragraph in paragraphs:
         paragraph = paragraph.strip()
@@ -38,28 +51,19 @@ def chunk_text(
         # Check if paragraph is a page marker e.g., "--- PAGE 5 ---"
         page_match = re.match(r"^--- PAGE (\d+) ---$", paragraph)
         if page_match:
+            if current_paragraphs:
+                emit_chunk()
+                current_paragraphs = []
+                current_word_count = 0
             current_page = int(page_match.group(1))
-            continue # Page marker itself is not added to the text
+            continue
             
         words = paragraph.split()
         para_word_count = len(words)
         
         # If adding this paragraph exceeds target words and we already have content, yield current chunk
         if current_word_count + para_word_count > target_words and current_paragraphs:
-            chunk_text_content = "\n\n".join(current_paragraphs)
-            
-            chunks.append({
-                "id": f"{doc_id}_chunk_{chunk_idx}",
-                "doc_id": doc_id,
-                "ticker": ticker.upper(),
-                "form_type": form_type.upper(),
-                "year": year,
-                "chunk_index": chunk_idx,
-                "page": current_page,
-                "text": chunk_text_content
-            })
-            
-            chunk_idx += 1
+            emit_chunk()
             
             # Carry over paragraphs for overlap
             overlap_count = min(overlap_paragraphs, len(current_paragraphs))
@@ -75,17 +79,7 @@ def chunk_text(
         
     # Yield final chunk if there's remaining content
     if current_paragraphs:
-        chunk_text_content = "\n\n".join(current_paragraphs)
-        chunks.append({
-            "id": f"{doc_id}_chunk_{chunk_idx}",
-            "doc_id": doc_id,
-            "ticker": ticker.upper(),
-            "form_type": form_type.upper(),
-            "year": year,
-            "chunk_index": chunk_idx,
-            "page": current_page,
-            "text": chunk_text_content
-        })
+        emit_chunk()
         
     logger.info(f"Generated {len(chunks)} chunks.")
     return chunks

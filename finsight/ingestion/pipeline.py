@@ -1,111 +1,95 @@
 import logging
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
+from hashlib import md5, sha256
+from pathlib import Path
 from typing import Optional
+from finsight.config import RAW_CACHE_DIR
 from finsight.database.connection import get_db_connection
 from finsight.database import models
-from finsight.ingestion.edgar_client import download_filing, get_cik_for_ticker, get_company_name_from_sec
+from finsight.database.keyword_index import replace_document_keywords
+from finsight.ingestion.edgar_client import download_filings, get_cik_for_ticker, get_company_name_from_sec
 from finsight.ingestion.parser import parse_document
 from finsight.ingestion.chunker import chunk_text
 from finsight.ingestion.embedder import get_embeddings
-from finsight.vector_db.client import upsert_chunks
+from finsight.ingestion.files import write_file_atomically
+from finsight.vector_db.client import replace_document_chunks
 
 logger = logging.getLogger(__name__)
 
-def ingest_ticker_filing(ticker: str, form_type: str, year: int) -> str:
-    """
-    Orchestrates the entire ingestion pipeline for a given ticker, form type, and year.
-    1. Fetches CIK and company name if company is not already in SQLite DB.
-    2. Downloads raw filing and registers it as PENDING in SQLite.
-    3. Extracts text from the raw filing.
-    4. Chunks the text.
-    5. Embeds chunks.
-    6. Stores vectors and text in ChromaDB.
-    7. Marks document as PROCESSED in SQLite.
-    Returns the document ID on success.
-    """
+def _index_document(conn, file_path: str, ticker: str, form_type: str, year: int, doc_id: str, **source_metadata):
+    text = parse_document(file_path)
+    chunks = chunk_text(text, ticker, form_type, year, doc_id)
+    if not chunks:
+        raise ValueError("Document has no indexable text.")
+
+    metadata = {key: value for key, value in source_metadata.items() if value is not None}
+    for chunk in chunks:
+        chunk.update(metadata)
+    embeddings = get_embeddings([chunk["text"] for chunk in chunks])
+    replace_document_chunks(doc_id, chunks, embeddings)
+    with conn:
+        replace_document_keywords(conn, doc_id, chunks)
+        models.update_document_status(conn, doc_id, "PROCESSED", datetime.now(timezone.utc).isoformat())
+
+
+def ingest_ticker_filings(
+    ticker: str, form_type: str, fiscal_year: int, fiscal_quarter: Optional[int] = None
+) -> list[str]:
+    """Index every matching SEC accession, updating any corresponding legacy document in place."""
     ticker = ticker.upper()
     form_type = form_type.upper()
-    
-    conn = get_db_connection()
-    doc_id = None
-    
-    try:
-        # Step 1: Check if company exists in DB, otherwise fetch and add it
+    doc_ids = []
+    failures = []
+
+    with closing(get_db_connection()) as conn:
         company = models.get_company(conn, ticker)
-        if not company:
-            logger.info(f"Company {ticker} not found in DB. Fetching metadata from SEC EDGAR...")
+        if company:
+            cik = company["cik"]
+        else:
             cik = get_cik_for_ticker(ticker)
-            name = get_company_name_from_sec(ticker)
-            models.add_company(conn, ticker, name, cik)
-            logger.info(f"Registered company {ticker} ({name}, CIK: {cik}) in SQLite.")
-            
-        # Step 2: Download filing and register PENDING in SQLite
-        logger.info(f"Downloading {form_type} filing for {ticker} (Year: {year})...")
-        filing_meta = download_filing(ticker, form_type, year)
-        
-        doc_id = filing_meta["id"]
-        
-        # Add to SQLite DB as PENDING
-        models.add_document(
-            conn=conn,
-            doc_id=doc_id,
-            ticker=ticker,
-            form_type=form_type,
-            filing_date=filing_meta["filing_date"],
-            accession_number=filing_meta["accession_number"],
-            url=filing_meta["url"],
-            file_path=filing_meta["file_path"],
-            status="PENDING"
-        )
-        
-        # Step 3: Parse raw text from downloaded filing file
-        logger.info(f"Parsing document text from {filing_meta['file_path']}...")
-        raw_text = parse_document(filing_meta["file_path"])
-        if not raw_text.strip():
-            raise ValueError("Parsed text is empty!")
-            
-        # Step 4: Chunk text
-        chunks = chunk_text(
-            text=raw_text,
-            ticker=ticker,
-            form_type=form_type,
-            year=year,
-            doc_id=doc_id
-        )
-        
-        if not chunks:
-            raise ValueError("No chunks generated from filing!")
-            
-        # Step 5: Embed chunks
-        chunk_texts = [c["text"] for c in chunks]
-        logger.info(f"Generating embeddings for {len(chunk_texts)} chunks...")
-        embeddings = get_embeddings(chunk_texts)
-        
-        # Step 6: Upsert into ChromaDB
-        logger.info(f"Storing chunks in ChromaDB...")
-        upsert_chunks(chunks, embeddings)
-        
-        # Step 7: Update document status to PROCESSED
-        processed_at = datetime.utcnow().isoformat()
-        models.update_document_status(
-            conn=conn,
-            doc_id=doc_id,
-            status="PROCESSED",
-            processed_at=processed_at
-        )
-        logger.info(f"Successfully processed and indexed {ticker} {form_type} for {year}. Doc ID: {doc_id}")
-        return doc_id
-        
-    except Exception as e:
-        logger.error(f"Failed to ingest filing for {ticker} {form_type} {year}: {e}")
-        if doc_id:
+            models.add_company(conn, ticker, get_company_name_from_sec(ticker), cik)
+        # A transcript upload can register a placeholder when SEC is unavailable.
+        if not cik.isdigit():
+            cik = get_cik_for_ticker(ticker)
+            models.add_company(conn, ticker, get_company_name_from_sec(ticker), cik)
+
+        for filing in download_filings(cik, form_type, fiscal_year, fiscal_quarter):
+            accession = filing["accession_number"]
+            existing = models.get_filing_by_accession(conn, accession)
+            doc_id = existing["id"] if existing else accession
+            period = {
+                "fiscal_year": filing["fiscal_year"],
+                "fiscal_quarter": filing["fiscal_quarter"],
+                "report_date": filing["report_date"],
+            }
             try:
+                models.add_document(
+                    conn, doc_id, ticker, form_type, filing["filing_date"],
+                    accession, filing["url"], filing["file_path"], **period,
+                )
+                _index_document(
+                    conn, filing["file_path"], ticker, form_type, int(filing["filing_date"][:4]), doc_id,
+                    accession_number=accession, filing_date=filing["filing_date"], **period,
+                )
+                doc_ids.append(doc_id)
+            except Exception as exc:
                 models.update_document_status(conn, doc_id, "FAILED")
-            except Exception as db_err:
-                logger.error(f"Failed to update document status to FAILED in SQLite: {db_err}")
-        raise e
-    finally:
-        conn.close()
+                failures.append((accession, exc))
+                logger.exception("Failed to index SEC filing %s", accession)
+
+    if failures:
+        failed_accessions = ", ".join(accession for accession, _ in failures)
+        raise RuntimeError(f"Failed to index SEC filings: {failed_accessions}") from failures[0][1]
+    if not doc_ids:
+        quarter = f" Q{fiscal_quarter}" if fiscal_quarter is not None else ""
+        raise FileNotFoundError(f"No {form_type} filings found for {ticker} FY{fiscal_year}{quarter}.")
+    return doc_ids
+
+
+def ingest_ticker_filing(ticker: str, form_type: str, year: int) -> str:
+    """Compatibility entry point. Index all matching filings and return the first document ID."""
+    return ingest_ticker_filings(ticker, form_type, year)[0]
 
 
 def ingest_transcript_file(
@@ -127,10 +111,6 @@ def ingest_transcript_file(
     8. Marks document as PROCESSED in SQLite.
     Returns the document ID on success.
     """
-    import hashlib
-    from pathlib import Path
-    from finsight.config import RAW_CACHE_DIR
-    
     ticker = ticker.upper()
     quarter_str = f"Q{quarter}" if quarter else ""
     form_type = "TRANSCRIPT"
@@ -148,28 +128,29 @@ def ingest_transcript_file(
                 name = get_company_name_from_sec(ticker)
             except Exception as e:
                 logger.warning(f"Failed to fetch metadata from SEC EDGAR for {ticker}: {e}. Using defaults.")
-                cik = f"MOCK{hashlib.md5(ticker.encode()).hexdigest()[:6]}"
+                cik = f"MOCK{md5(ticker.encode(), usedforsecurity=False).hexdigest()[:6]}"
                 name = f"{ticker} Corp"
             models.add_company(conn, ticker, name, cik)
             logger.info(f"Registered company {ticker} ({name}, CIK: {cik}) in SQLite.")
             
-        # Step 2: Save the uploaded file content to data/raw_filings/TRANSCRIPTS/ticker
-        cache_dir = RAW_CACHE_DIR / "TRANSCRIPTS" / ticker
+        # Use a content-addressed path so a later upload with the same name cannot replace this file.
+        cache_dir = RAW_CACHE_DIR / "TRANSCRIPTS"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Save file to disk
-        local_file_path = cache_dir / file_name
-        with open(local_file_path, "wb") as f:
-            f.write(file_content)
-            
-        # Generate accession number / doc ID
-        file_hash = hashlib.md5(file_content).hexdigest()[:10]
+        file_name = Path(file_name.replace("\\", "/")).name
+        suffix = Path(file_name).suffix.lower()
+        local_file_path = cache_dir / f"{sha256(file_content).hexdigest()}{suffix}"
+        if not local_file_path.is_file():
+            write_file_atomically(local_file_path, file_content)
+
+        # Preserve the existing transcript identity when recovering or re-uploading a document.
+        file_hash = md5(file_content, usedforsecurity=False).hexdigest()[:10]
         q_suffix = f"_{quarter_str}" if quarter_str else ""
         doc_id = f"{ticker}_{form_type}_{year}{q_suffix}_{file_hash}"
         accession_number = file_hash
         
         # Add to SQLite DB as PENDING
-        filing_date = datetime.utcnow().strftime("%Y-%m-%d")
+        existing = models.get_document(conn, doc_id)
+        filing_date = existing["filing_date"] if existing else datetime.now(timezone.utc).date().isoformat()
         models.add_document(
             conn=conn,
             doc_id=doc_id,
@@ -179,44 +160,16 @@ def ingest_transcript_file(
             accession_number=accession_number,
             url=f"LOCAL://{file_name}",
             file_path=str(local_file_path),
-            status="PENDING"
+            status="PENDING",
+            fiscal_year=year,
+            fiscal_quarter=quarter,
         )
-        
-        # Step 3: Parse raw text from downloaded filing file
-        logger.info(f"Parsing document text from {local_file_path}...")
-        raw_text = parse_document(str(local_file_path))
-        if not raw_text.strip():
-            raise ValueError("Parsed text is empty!")
-            
-        # Step 4: Chunk text
-        chunks = chunk_text(
-            text=raw_text,
-            ticker=ticker,
-            form_type=form_type,
-            year=year,
-            doc_id=doc_id
+
+        _index_document(
+            conn, str(local_file_path), ticker, form_type, year, doc_id,
+            fiscal_year=year, fiscal_quarter=quarter,
         )
-        
-        if not chunks:
-            raise ValueError("No chunks generated from transcript!")
-            
-        # Step 5: Embed chunks
-        chunk_texts = [c["text"] for c in chunks]
-        logger.info(f"Generating embeddings for {len(chunk_texts)} chunks...")
-        embeddings = get_embeddings(chunk_texts)
-        
-        # Step 6: Upsert into ChromaDB
-        logger.info(f"Storing chunks in ChromaDB...")
-        upsert_chunks(chunks, embeddings)
-        
-        # Step 7: Update document status to PROCESSED
-        processed_at = datetime.utcnow().isoformat()
-        models.update_document_status(
-            conn=conn,
-            doc_id=doc_id,
-            status="PROCESSED",
-            processed_at=processed_at
-        )
+
         logger.info(f"Successfully processed and indexed {ticker} {form_type} for {year}. Doc ID: {doc_id}")
         return doc_id
         

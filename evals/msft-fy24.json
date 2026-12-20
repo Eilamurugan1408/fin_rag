@@ -1,0 +1,121 @@
+{
+  "name": "Microsoft FY2024 filings and calls",
+  "companies": [{"ticker": "MSFT", "name": "Microsoft Corporation", "cik": "0000789019"}],
+  "documents": [
+    {
+      "id": "annual",
+      "file": "corpus/msft-fy24-10k.html",
+      "ticker": "MSFT",
+      "form_type": "10-K",
+      "fiscal_year": 2024,
+      "accession_number": "0000950170-24-087843",
+      "filing_date": "2024-07-30",
+      "report_date": "2024-06-30",
+      "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000095017024087843/msft-20240630.htm"
+    },
+    {
+      "id": "quarterly",
+      "file": "corpus/msft-fy24-q2-10q.html",
+      "ticker": "MSFT",
+      "form_type": "10-Q",
+      "fiscal_year": 2024,
+      "fiscal_quarter": 2,
+      "accession_number": "0000950170-24-008814",
+      "filing_date": "2024-01-30",
+      "report_date": "2023-12-31",
+      "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000095017024008814/msft-20231231.htm"
+    },
+    {
+      "id": "q2-call",
+      "file": "corpus/msft-fy24-q2-call.txt",
+      "ticker": "MSFT",
+      "form_type": "TRANSCRIPT",
+      "fiscal_year": 2024,
+      "fiscal_quarter": 2,
+      "source_url": "https://www.microsoft.com/en-us/investor/events/fy-2024/earnings-fy-2024-q2"
+    },
+    {
+      "id": "q3-call",
+      "file": "corpus/msft-fy24-q3-call.txt",
+      "ticker": "MSFT",
+      "form_type": "TRANSCRIPT",
+      "fiscal_year": 2024,
+      "fiscal_quarter": 3,
+      "source_url": "https://www.microsoft.com/en-us/investor/events/fy-2024/earnings-fy-2024-q3"
+    }
+  ],
+  "cases": [
+    {
+      "id": "annual-revenue",
+      "question": "What was Microsoft's consolidated revenue for the full FY2024 fiscal year?",
+      "filters": {"ticker": "MSFT", "fiscal_year": 2024},
+      "answer": "$245,122 million",
+      "answer_terms": [["245,122 million", "245.122 billion", "245.12 billion", "245.1 billion"]],
+      "evidence": [{"document": "annual", "passage": "Consolidated revenue for the full fiscal year was $245,122 million."}]
+    },
+    {
+      "id": "annual-cloud-revenue",
+      "question": "How much Microsoft Cloud revenue did the FY2024 10-K report for the full year?",
+      "filters": {"ticker": "MSFT", "form_type": "10-K", "fiscal_year": 2024},
+      "answer": "$137.4 billion",
+      "answer_terms": [["137.4 billion", "137,400 million"]],
+      "evidence": [{"document": "annual", "passage": "Annual Microsoft Cloud revenue reached $137.4 billion"}]
+    },
+    {
+      "id": "q2-operating-income",
+      "question": "What was consolidated operating income in Microsoft's FY2024 second quarter?",
+      "filters": {"ticker": "MSFT", "fiscal_year": 2024, "fiscal_quarter": 2},
+      "answer": "$27,032 million",
+      "answer_terms": [["27,032 million", "27.032 billion", "27.03 billion", "27.0 billion"]],
+      "evidence": [{"document": "quarterly", "passage": "consolidated operating income was $27,032 million."}]
+    },
+    {
+      "id": "q2-cloud-revenue",
+      "question": "What Microsoft Cloud revenue did management report on the FY2024 Q2 earnings call?",
+      "filters": {"ticker": "MSFT", "form_type": "TRANSCRIPT", "fiscal_year": 2024, "fiscal_quarter": 2},
+      "answer": "$33.7 billion",
+      "answer_terms": [["33.7 billion", "33,700 million"]],
+      "evidence": [{"document": "q2-call", "passage": "Quarterly Microsoft Cloud revenue reached $33.7 billion"}]
+    },
+    {
+      "id": "q3-ai-contribution",
+      "question": "How many percentage points did AI services contribute to Azure and other cloud services revenue growth in FY2024 Q3?",
+      "filters": {"ticker": "MSFT", "form_type": "TRANSCRIPT", "fiscal_year": 2024, "fiscal_quarter": 3},
+      "answer": "7 percentage points",
+      "answer_terms": [["7 percentage points", "7 points"]],
+      "evidence": [{"document": "q3-call", "passage": "AI services accounted for 7 percentage points of that growth."}]
+    },
+    {
+      "id": "compare-azure-growth",
+      "question": "What year-over-year growth did Microsoft report for Azure and other cloud services revenue on its FY2024 Q2 and Q3 earnings calls?",
+      "filters": {"ticker": "MSFT", "form_type": "TRANSCRIPT", "fiscal_year": 2024},
+      "answer": "30% in Q2 and 31% in Q3",
+      "answer_terms": [["30%", "30 percent"], ["31%", "31 percent"]],
+      "evidence": [
+        {"document": "q2-call", "passage": "Azure and other cloud services revenue grew 30% year over year."},
+        {"document": "q3-call", "passage": "Azure and other cloud services revenue grew 31% year over year."}
+      ]
+    },
+    {
+      "id": "unsupported-azure-income",
+      "question": "What was the standalone operating income of Azure and other cloud services in FY2024 Q2?",
+      "filters": {"ticker": "MSFT", "fiscal_year": 2024, "fiscal_quarter": 2},
+      "answer": null,
+      "evidence": []
+    },
+    {
+      "id": "unsupported-copilot-seats",
+      "question": "What was the exact number of paid Microsoft 365 Copilot seats disclosed on the FY2024 Q3 earnings call?",
+      "filters": {"ticker": "MSFT", "form_type": "TRANSCRIPT", "fiscal_year": 2024, "fiscal_quarter": 3},
+      "answer": null,
+      "evidence": []
+    },
+    {
+      "id": "unsupported-year",
+      "question": "What was the annual consolidated revenue in FY2026?",
+      "filters": {"ticker": "MSFT", "form_type": "10-K", "fiscal_year": 2026},
+      "answer": null,
+      "evidence": []
+    }
+  ]
+}

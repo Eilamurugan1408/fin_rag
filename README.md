@@ -6,12 +6,15 @@ FinSight AI is a premium, Retrieval-Augmented Generation (RAG) platform that str
 
 ## 🚀 Key Features
 
-*   **Automated SEC EDGAR Ingestion:** Download and index full-text 10-K and 10-Q filings directly from the SEC database using compliance-friendly rate-limited fetchers.
+*   **Automated SEC EDGAR Ingestion:** Download and index each 10-K or 10-Q by accession number. Select a fiscal year to ingest all matching filings, or select a fiscal quarter to ingest only matching 10-Qs.
 *   **Transcript Upload Support:** Ingest earnings call transcripts in PDF or TXT formats, parsing structure and chunking pages dynamically.
-*   **Hybrid Retrieval Engine:** Combines dense semantic search (ChromaDB + OpenAI Embeddings) with lexical keyword matching (BM25) to capture both high-level context and specific financial figures.
+*   **Recoverable Ingestion:** SEC imports and transcript uploads enter a SQLite job queue. The worker resumes interrupted jobs after a restart and retries failed attempts with a short delay. The dashboard shows job status and lets you retry a failed import.
+*   **Hybrid Retrieval Engine:** Combines dense search in ChromaDB with BM25-ranked keyword matches from a persistent SQLite FTS5 index. Both searches apply ticker, form, and fiscal-period filters before reranking.
 *   **State-of-the-Art Reranking:** Employs a local Cross-Encoder reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`) to re-score candidate chunks, falling back to an elegant Normalized Score Fusion when offline.
-*   **Grounded QA with Citations:** Generates answers via GPT-4o with strict instructions to restrict statements to the retrieved context and append inline source citations (e.g., `[Source: AAPL 2024 10-K, p. 12]`).
-*   **Premium Glassmorphic UI:** A beautifully styled custom Streamlit UI featuring a modern dark theme, real-time ingestion status indicators, interactive filters, and an expandable retrieved-source sidebar.
+*   **Grounded QA with Citations:** The live model proposes excerpts from numbered passages. FinSight checks the entire quoted sentence and verifies numeric values, units, and fiscal periods before displaying it. Each citation opens the exact indexed excerpt, with its PDF page number when available.
+    Re-ingest previously indexed PDFs to recover their page numbers.
+*   **Premium Glassmorphic UI:** A Next.js/React dark-themed dashboard with streaming chat responses, real-time ingestion status indicators, interactive filters, an expandable retrieved-source sidebar, and a two-company comparative analysis mode. (A legacy Streamlit UI is still included in `app.py`.)
+*   **Streaming Answers:** The Server-Sent Events endpoint (`/api/v1/query/stream`) sends retrieved passages first, then delivers checked claims as complete excerpts.
 *   **Robust Development Fallbacks:** Features an automated **Mock Mode** that generates deterministic mock embeddings and simulated context answers if an OpenAI API key is not supplied.
 
 ---
@@ -29,18 +32,19 @@ graph TD
         C -->|Text Chunks| D[Embedder: OpenAI text-embedding-3-small]
         D -->|Vector Embeddings| E[(ChromaDB Vector Store)]
         C -->|Document Metadata| F[(SQLite Metadata Audit DB)]
+        C -->|Searchable passages| I[(SQLite FTS5 Index)]
     end
 
     %% Query Pipeline
     subgraph Query ["Online Query RAG Pipeline"]
         G[User Query] -->|Embed Query| H[OpenAI Embeddings]
         H -->|Semantic Search| E
-        G -->|Tokenize Query| I[BM25 Index]
+        G -->|Ranked keyword lookup| I
         E -->|Dense Candidates| J[Merge Engine]
         I -->|Sparse Candidates| J
         J -->|Top Candidates| K[Cross-Encoder Reranker]
         K -->|Reranked Context Chunks| L[GPT-4o Answer Generator]
-        L -->|Stream Answer + Citations| M[Streamlit Chat UI]
+        L -->|SSE Token Stream + Citations| M[Next.js Chat UI]
     end
 ```
 
@@ -49,9 +53,15 @@ graph TD
 ## 📁 Repository Structure
 
 ```directory
-├── app.py                     # Custom-styled Streamlit frontend app
+├── frontend/                  # Next.js/React dashboard (primary UI)
+│   ├── app/                   # App Router pages, layout, global styles
+│   ├── components/            # Header, sidebar, chat panel, comparative panel, etc.
+│   └── lib/                   # API client + SSE streaming client
+├── app.py                     # Legacy Streamlit frontend app
 ├── requirements.txt           # Python application dependencies
+├── requirements-dev.txt       # + pytest/httpx for running the test suite
 ├── .env.example               # Template environment configuration file
+├── tests/                     # Pytest suite (chunker, search, generator, EDGAR retry, API routes)
 ├── docs/
 │   └── FinSight_AI_PRD.md     # Product Requirements Document (PRD)
 ├── scripts/
@@ -134,8 +144,20 @@ The FastAPI backend manages document ingestion, DB storage, and RAG execution. S
 .venv\Scripts\uvicorn.exe finsight.api.main:app --reload --port 8000
 ```
 
-### 2. Run the Streamlit Frontend Client
-In a separate terminal tab (with the virtual environment activated), start the user interface:
+### 2. Run the Next.js Frontend
+In a separate terminal tab, install dependencies once and start the dev server:
+```powershell
+cd frontend
+npm install
+copy .env.local.example .env.local
+npm run dev
+```
+This opens the dashboard at `http://localhost:3000`. `.env.local` sets `NEXT_PUBLIC_API_URL` (defaults to `http://localhost:8000`, matching the backend above).
+
+For a production build: `npm run build` then `npm run start`.
+
+### 2b. (Legacy) Run the Streamlit Frontend
+The original Streamlit UI in `app.py` still works and talks to the same backend:
 ```powershell
 .venv\Scripts\streamlit.exe run app.py
 ```
@@ -150,7 +172,8 @@ For batch operations or headless workflows, you can trigger ingestion and query 
 ### Ingestion Script
 To fetch a company's SEC filings directly via CLI:
 ```powershell
-python scripts/run_ingest.py --ticker MSFT --form 10-K --year 2024
+python scripts/run_ingest.py --ticker MSFT --form 10-K --fiscal-year 2024
+python scripts/run_ingest.py --ticker MSFT --form 10-Q --fiscal-year 2024
 ```
 To ingest a local earnings transcript file:
 ```powershell
@@ -160,8 +183,15 @@ python scripts/run_ingest.py --ticker TSLA --form TRANSCRIPT --year 2024 --file 
 ### Query Script
 To run a query directly in the terminal:
 ```powershell
-python scripts/run_query.py "What were Apple's primary risk factors in 2024?" --ticker AAPL --form 10-K --year 2024
+python scripts/run_query.py "What were Apple's primary risk factors in 2024?" --ticker AAPL --form 10-K --fiscal-year 2024
+python scripts/run_query.py "What drove the change in cash flow?" --ticker MSFT --form 10-Q --fiscal-year 2024 --fiscal-quarter 2
 ```
+
+SEC ingestion reads the fiscal year and quarter from XBRL and stores them alongside the reporting period end and filing date. Annual reports appear in fiscal-year searches. Use a quarter filter for quarterly filings and transcripts. Re-ingest existing records to add fiscal filters to their indexed passages.
+
+FinSight requires a Python SQLite build with FTS5 enabled. The first API or CLI query startup copies previously indexed passages from Chroma to SQLite in batches without running the embedding model again.
+
+Both ingestion endpoints return a job ID after the upload or request has been saved. Transcript uploads return HTTP 202. Fetch `GET /api/v1/ingest/jobs/{job_id}` for status and resulting document IDs. After three failed attempts, use the dashboard or `POST /api/v1/ingest/jobs/{job_id}/retry` to resume the job. The API and CLI coordinate through the same local SQLite queue and process one import at a time.
 
 ---
 
@@ -175,6 +205,44 @@ If you do not have an OpenAI API key, or want to test features locally without i
 
 ---
 
+## ✅ Running Tests
+
+The test suite runs fully offline (mock mode + monkeypatched network/DB calls — no OpenAI, SEC EDGAR, or ChromaDB access needed) and never touches the real `data/` directory:
+```powershell
+pip install -r requirements-dev.txt
+pytest
+```
+Coverage: chunking boundaries/overlap, hybrid search merge & score-fusion ranking, mock-mode answer generation (streaming and non-streaming), EDGAR retry/backoff behavior, SQLite CRUD operations, and FastAPI route contracts (validation, error handling, SSE streaming).
+
+## RAG Evaluation
+
+Run the evaluation from the repository root with the development requirements installed.
+
+```powershell
+python scripts/run_rag_eval.py
+python scripts/run_rag_eval.py --json
+python scripts/run_rag_eval.py --mode live --top-k 4 --json
+```
+
+The [evaluation dataset](evals/msft-fy24.json) contains short factual summaries sourced from two Microsoft SEC filings and two earnings-call transcripts. The manifest records the original source URLs, known answers, and exact evidence passages in the local fixtures. The nine cases include six supported questions, two unsupported questions with related context, and one unsupported question with an empty fiscal filter result.
+
+The runner ingests the fixtures into temporary SQLite and Chroma indexes and calls the query and source APIs. By default it uses FinSight's offline mock mode. Live mode uses the configured OpenAI embedding and answer models, sends fixture text to OpenAI, and requires an API key.
+
+| Metric | What passes |
+|---|---|
+| Evidence recall@k | Each required passage appears in the first k retrieved chunks from the expected document. |
+| Known-answer match | The answer contains an accepted wording or value for every expected fact. |
+| Citation resolution | Each numbered citation links to an API response containing the exact retrieved passage. |
+| Required passages cited | Each required evidence passage is linked by a resolved citation. |
+| Abstention | An unsupported question gets exactly `Insufficient data in index.`. A separate score covers unsupported questions that still retrieved passages. |
+
+The default run reports misses and exits successfully when the evaluation completes. Add `--strict` to exit with status 1 if any scored check misses. Mock mode provides a reproducible pipeline baseline. It currently returns related snippets for unsupported questions with context, so the default fixture set exposes abstention misses in strict mode.
+
+Live numeric answers require a verbatim sentence with explicit units and a reporting period supported by the cited passage and its fiscal metadata. The verifier accepts exact scale conversions such as `$2 billion` and `$2,000 million`, and distinguishes percentages from percentage points. Ambiguous figures, derived calculations, and figures from a conflicting period are omitted. If some claims pass, the API returns those excerpts with a partial-answer note. If none pass, it returns `Insufficient data in index.`
+
+---
+
 ## 📝 Compliance Notes
 *   **EDGAR Rate Limiting:** FinSight AI respects the SEC's limit of 10 requests per second. The client caches downloaded files locally under `data/raw_filings/` to prevent duplicate network hits.
+*   **EDGAR Retry Policy:** Transient failures (429 rate-limit, 5xx server errors, timeouts, connection errors) are retried up to 3 times with exponential backoff (1s, 2s, 4s). Non-retryable client errors (e.g. 404) fail immediately.
 *   **Grounding Prompting:** The LLM's system prompt strictly orders it to avoid extrapolation and answer with `"Insufficient data in index."` if the retrieved source chunks do not provide clear evidence.

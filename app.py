@@ -3,6 +3,8 @@ import requests
 import json
 import os
 import re
+import threading
+import time
 from datetime import datetime
 
 # ==========================================
@@ -130,21 +132,30 @@ st.markdown("""
         font-weight: 600;
     }
     
-    /* Custom citation highlight */
-    .citation {
-        color: #818cf8;
-        font-weight: 600;
-        background-color: rgba(99, 102, 241, 0.1);
-        padding: 0.1rem 0.3rem;
-        border-radius: 4px;
-        border: 1px solid rgba(99, 102, 241, 0.25);
-    }
-    
 </style>
 """, unsafe_allow_html=True)
 
 # Backend URL config
 BACKEND_URL = os.getenv("API_URL", "http://localhost:8000")
+
+def link_citations(text, chunks):
+    """Attach each numbered citation to the passage from that answer's sources."""
+    source_urls = {str(number): chunk.get("source_url") for number, chunk in enumerate(chunks, start=1)}
+
+    def link(match):
+        number = match.group(1)
+        source_url = source_urls.get(number)
+        if source_url:
+            return f"[Source {number}]({BACKEND_URL.rstrip('/')}{source_url})"
+        return "[Source unavailable]"
+
+    return re.sub(r"\[Source: ([1-9]\d*)\]", link, text)
+
+
+def source_label(meta):
+    year = f"FY{meta['fiscal_year']}" if meta.get("fiscal_year") else meta["year"]
+    quarter = f" Q{meta['fiscal_quarter']}" if meta.get("fiscal_quarter") else ""
+    return f"{meta['ticker']} {year}{quarter} {meta['form_type']}"
 
 # ==========================================
 # API Helper Functions
@@ -187,8 +198,106 @@ def query_rag(query_text, ticker=None, form_type=None, year=None):
     except Exception as e:
         return {"error": f"Failed to connect to backend: {e}"}
 
-def trigger_sec_ingest(ticker, form_type, year):
-    payload = {"ticker": ticker, "form_type": form_type, "year": int(year)}
+def stream_rag_query(query_text, ticker=None, form_type=None, fiscal_year=None, fiscal_quarter=None):
+    """
+    Calls the SSE streaming query endpoint. Returns (token_generator, sources_holder, error_holder).
+    - token_generator yields text deltas, suitable for st.write_stream().
+    - sources_holder["chunks"] is populated with the retrieved chunks once the 'sources' event arrives.
+    - error_holder["detail"] is populated if an 'error' event or connection failure occurs.
+    """
+    payload = {
+        "query": query_text,
+        "ticker": ticker if ticker else None,
+        "form_type": form_type if form_type else None,
+        "fiscal_year": fiscal_year,
+        "fiscal_quarter": fiscal_quarter,
+        "n_results": 8
+    }
+    sources_holder = {"chunks": []}
+    error_holder = {"detail": None}
+
+    def token_generator():
+        try:
+            with requests.post(
+                f"{BACKEND_URL}/api/v1/query/stream", json=payload, stream=True, timeout=60
+            ) as r:
+                if r.status_code != 200:
+                    error_holder["detail"] = f"API Error ({r.status_code}): {r.text}"
+                    return
+                event_type = None
+                for line in r.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
+                    if line.startswith("event:"):
+                        event_type = line[len("event:"):].strip()
+                    elif line.startswith("data:"):
+                        data_str = line[len("data:"):].strip()
+                        try:
+                            data = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if event_type == "sources":
+                            sources_holder["chunks"] = data.get("chunks", [])
+                        elif event_type == "token":
+                            text = data.get("text", "")
+                            if text:
+                                yield text
+                        elif event_type == "error":
+                            error_holder["detail"] = data.get("detail", "Unknown error")
+        except Exception as e:
+            error_holder["detail"] = f"Failed to connect to backend: {e}"
+
+    return token_generator(), sources_holder, error_holder
+
+def _comparative_stream_worker(key, query_text, ticker, form_type, fiscal_year, fiscal_quarter, state):
+    """
+    Runs one SSE query scoped to a single ticker and accumulates results into state[key],
+    so two of these can run concurrently in background threads for comparative mode.
+    state[key] = {"text": str, "chunks": list, "error": str|None, "done": bool}
+    """
+    state[key] = {"text": "", "chunks": [], "error": None, "done": False}
+    payload = {
+        "query": query_text,
+        "ticker": ticker,
+        "form_type": form_type if form_type else None,
+        "fiscal_year": fiscal_year,
+        "fiscal_quarter": fiscal_quarter,
+        "n_results": 8
+    }
+    try:
+        with requests.post(
+            f"{BACKEND_URL}/api/v1/query/stream", json=payload, stream=True, timeout=60
+        ) as r:
+            if r.status_code != 200:
+                state[key]["error"] = f"API Error ({r.status_code}): {r.text}"
+                return
+            event_type = None
+            for line in r.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                if line.startswith("event:"):
+                    event_type = line[len("event:"):].strip()
+                elif line.startswith("data:"):
+                    try:
+                        data = json.loads(line[len("data:"):].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    if event_type == "sources":
+                        state[key]["chunks"] = data.get("chunks", [])
+                    elif event_type == "token":
+                        state[key]["text"] += data.get("text", "")
+                    elif event_type == "error":
+                        state[key]["error"] = data.get("detail", "Unknown error")
+    except Exception as e:
+        state[key]["error"] = f"Failed to connect to backend: {e}"
+    finally:
+        state[key]["done"] = True
+
+def trigger_sec_ingest(ticker, form_type, fiscal_year, fiscal_quarter=None):
+    payload = {
+        "ticker": ticker, "form_type": form_type,
+        "fiscal_year": fiscal_year, "fiscal_quarter": fiscal_quarter,
+    }
     try:
         r = requests.post(f"{BACKEND_URL}/api/v1/ingest", json=payload, timeout=10)
         return r.status_code == 200, r.json()
@@ -209,7 +318,7 @@ def trigger_transcript_ingest(ticker, year, quarter, file_name, file_bytes):
             files=files,
             timeout=30
         )
-        return r.status_code == 200, r.json()
+        return r.ok, r.json()
     except Exception as e:
         return False, {"detail": str(e)}
 
@@ -225,15 +334,18 @@ with st.sidebar:
         st.caption("Pull 10-K/10-Q filings directly from SEC EDGAR")
         sec_ticker = st.text_input("Ticker Symbol", value="AAPL", key="sec_t").upper().strip()
         sec_form = st.selectbox("Form Type", ["10-K", "10-Q"], key="sec_f")
-        sec_year = st.number_input("Filing Year", min_value=2015, max_value=2026, value=2024, step=1, key="sec_y")
-        
-        if st.button("Download & Ingest SEC Filing", use_container_width=True):
+        sec_year = st.number_input("Fiscal year", min_value=1900, max_value=9998, value=2024, step=1, key="sec_y")
+        sec_quarter = None
+        if sec_form == "10-Q":
+            sec_quarter = st.selectbox("Fiscal quarter", [None, 1, 2, 3], format_func=lambda x: f"Q{x}" if x else "All")
+
+        if st.button("Download & Index SEC Filings", use_container_width=True):
             if not sec_ticker:
                 st.error("Please enter a ticker symbol.")
             else:
-                success, resp = trigger_sec_ingest(sec_ticker, sec_form, sec_year)
+                success, resp = trigger_sec_ingest(sec_ticker, sec_form, sec_year, sec_quarter)
                 if success:
-                    st.success(f"Ingestion started for {sec_ticker} {sec_form} {sec_year} in background!")
+                    st.success(resp["message"])
                     st.rerun()
                 else:
                     st.error(f"Failed to start ingestion: {resp.get('detail', 'Unknown error')}")
@@ -241,7 +353,7 @@ with st.sidebar:
     with ingest_tab2:
         st.caption("Upload earnings transcript (PDF/TXT)")
         trans_ticker = st.text_input("Ticker Symbol", value="TSLA", key="tr_t").upper().strip()
-        trans_year = st.number_input("Year", min_value=2015, max_value=2026, value=2024, step=1, key="tr_y")
+        trans_year = st.number_input("Transcript fiscal year", min_value=1900, max_value=9998, value=2024, step=1, key="tr_y")
         trans_quarter = st.selectbox("Quarter (Optional)", [None, 1, 2, 3, 4], format_func=lambda x: f"Q{x}" if x else "N/A", key="tr_q")
         trans_file = st.file_uploader("Upload PDF or TXT transcript", type=["pdf", "txt"])
         
@@ -251,7 +363,7 @@ with st.sidebar:
             elif not trans_file:
                 st.error("Please select a file to upload.")
             else:
-                with st.spinner("Parsing and indexing transcript..."):
+                with st.spinner("Uploading transcript…"):
                     success, resp = trigger_transcript_ingest(
                         ticker=trans_ticker,
                         year=trans_year,
@@ -260,10 +372,34 @@ with st.sidebar:
                         file_bytes=trans_file.read()
                     )
                     if success:
-                        st.success(f"Transcript ingested! ID: {resp.get('doc_id')}")
+                        st.success(resp["message"])
                         st.rerun()
                     else:
                         st.error(f"Ingestion failed: {resp.get('detail', 'Unknown error')}")
+
+    st.markdown("## Ingestion jobs")
+    st.button("Refresh jobs", key="refresh_ingestion_jobs")
+    try:
+        response = requests.get(f"{BACKEND_URL}/api/v1/ingest/jobs", params={"limit": 8}, timeout=3)
+        response.raise_for_status()
+        recent_jobs = response.json()["jobs"]
+    except (requests.RequestException, ValueError):
+        st.caption("Could not load ingestion jobs.")
+        recent_jobs = []
+
+    for job in recent_jobs:
+        quarter = f" Q{job['fiscal_quarter']}" if job["fiscal_quarter"] else ""
+        status = "Retry scheduled" if job["status"] == "queued" and job["last_error"] else job["status"].capitalize()
+        st.write(f"{job['ticker']} {job['form_type']} FY{job['fiscal_year']}{quarter} · {status}")
+        if job["last_error"]:
+            st.caption(job["last_error"])
+        if job["status"] == "failed" and st.button("Retry import", key=f"retry_{job['id']}"):
+            try:
+                response = requests.post(f"{BACKEND_URL}/api/v1/ingest/jobs/{job['id']}/retry", timeout=3)
+                response.raise_for_status()
+                st.rerun()
+            except requests.RequestException:
+                st.error("Could not retry the ingestion job.")
 
     st.markdown("## 📋 Ingested Corpora")
     
@@ -335,122 +471,224 @@ if "messages" not in st.session_state:
 if "last_chunks" not in st.session_state:
     st.session_state.last_chunks = []
 
-# Layout split for Chat Interface and Sources Sidebar
-chat_col, source_col = st.columns([2.2, 1.1])
+# Top-level mode tabs: single-company chat vs. two-company comparative analysis
+main_tab1, main_tab2 = st.tabs(["💬 Single-Company Chat", "⚖️ Comparative Analysis"])
 
-with chat_col:
-    st.markdown("### 💬 RAG Chat Room")
-    
-    # Render metadata query filters
-    with st.expander("🔍 Filter Search Scope & Metadata", expanded=True):
-        f_cols = st.columns(3)
-        with f_cols[0]:
-            # Company filter
-            comp_list = ["ALL"] + [c["ticker"] for c in get_companies()]
-            filter_ticker = st.selectbox("Ticker Filter", comp_list)
-            selected_ticker = None if filter_ticker == "ALL" else filter_ticker
-        with f_cols[1]:
-            # Form Type filter
-            selected_form = st.selectbox("Document Type Filter", ["ALL", "10-K", "10-Q", "TRANSCRIPT"])
-            selected_form = None if selected_form == "ALL" else selected_form
-        with f_cols[2]:
-            # Year filter
-            years_list = ["ALL"] + [str(y) for y in range(2020, 2027)]
-            filter_year = st.selectbox("Year Filter", years_list)
-            selected_year = None if filter_year == "ALL" else int(filter_year)
+with main_tab1:
+    # Layout split for Chat Interface and Sources Sidebar
+    chat_col, source_col = st.columns([2.2, 1.1])
 
-    # Clear chat session
-    if st.button("🧹 Clear Chat History", key="clear"):
-        st.session_state.messages = []
-        st.session_state.last_chunks = []
-        st.rerun()
+    with chat_col:
+        st.markdown("### 💬 RAG Chat Room")
 
-    # Display chat messages
-    for msg in st.session_state.messages:
-        role = msg["role"]
-        content = msg["content"]
-        
-        if role == "user":
-            st.chat_message("user", avatar="👤").markdown(f"**You:** {content}")
-        else:
-            # Highlight citations inside response dynamically for beautiful display
-            formatted_content = content
-            # Highlight [Source: XXX XQ Form, p. X] pattern
-            import re
-            citations = re.findall(r"(\[Source:\s*[^\]]+\])", formatted_content)
-            for cit in set(citations):
-                formatted_content = formatted_content.replace(cit, f'<span class="citation">{cit}</span>')
-                
-            st.chat_message("assistant", avatar="🤖").markdown(formatted_content, unsafe_allow_html=True)
+        # Render metadata query filters
+        with st.expander("🔍 Filter Search Scope & Metadata", expanded=True):
+            f_cols = st.columns(4)
+            with f_cols[0]:
+                # Company filter
+                comp_list = ["ALL"] + [c["ticker"] for c in get_companies()]
+                filter_ticker = st.selectbox("Ticker Filter", comp_list)
+                selected_ticker = None if filter_ticker == "ALL" else filter_ticker
+            with f_cols[1]:
+                # Form Type filter
+                selected_form = st.selectbox("Document Type Filter", ["ALL", "10-K", "10-Q", "TRANSCRIPT"])
+                selected_form = None if selected_form == "ALL" else selected_form
+            with f_cols[2]:
+                selected_year = st.number_input("Fiscal year", min_value=1900, max_value=9998, value=None, placeholder="Any year")
+            with f_cols[3]:
+                selected_quarter = st.selectbox("Fiscal quarter", [None, 1, 2, 3, 4], format_func=lambda x: f"Q{x}" if x else "Any quarter", key="chat_quarter")
 
-    # Chat Input Box
-    user_query = st.chat_input("Ask a financial question, e.g., 'Compare AWS and Azure revenue growth guidance'")
+        # Clear chat session
+        if st.button("🧹 Clear Chat History", key="clear"):
+            st.session_state.messages = []
+            st.session_state.last_chunks = []
+            st.rerun()
 
-    if user_query:
-        # Display user input
-        st.chat_message("user", avatar="👤").markdown(f"**You:** {user_query}")
-        st.session_state.messages.append({"role": "user", "content": user_query})
-        
-        # Call RAG Engine
-        with st.spinner("Searching files & generating verified answer..."):
-            result = query_rag(
+        # Display chat messages
+        for msg in st.session_state.messages:
+            role = msg["role"]
+            content = msg["content"]
+
+            if role == "user":
+                st.chat_message("user", avatar="👤").markdown(f"**You:** {content}")
+            else:
+                formatted_content = link_citations(content, msg.get("chunks", []))
+                st.chat_message("assistant", avatar="🤖").markdown(formatted_content)
+
+        # Chat Input Box
+        user_query = st.chat_input("Ask a financial question, e.g., 'What were the primary risk factors?'", key="single_chat_input")
+
+        if user_query:
+            # Display user input
+            st.chat_message("user", avatar="👤").markdown(f"**You:** {user_query}")
+            st.session_state.messages.append({"role": "user", "content": user_query})
+
+            # Call RAG Engine with streaming tokens
+            token_gen, sources_holder, error_holder = stream_rag_query(
                 query_text=user_query,
                 ticker=selected_ticker,
                 form_type=selected_form,
-                year=selected_year
+                fiscal_year=selected_year,
+                fiscal_quarter=selected_quarter,
             )
-            
-        if "error" in result:
-            st.error(result["error"])
-        else:
-            answer = result["answer"]
-            chunks = result.get("chunks", [])
-            
-            # Highlight citations
-            formatted_answer = answer
-            citations = re.findall(r"(\[Source:\s*[^\]]+\])", formatted_answer)
-            for cit in set(citations):
-                formatted_answer = formatted_answer.replace(cit, f'<span class="citation">{cit}</span>')
-                
-            # Display answer
-            st.chat_message("assistant", avatar="🤖").markdown(formatted_answer, unsafe_allow_html=True)
-            
-            st.session_state.messages.append({"role": "assistant", "content": answer})
-            st.session_state.last_chunks = chunks
-            
-            # Force rerun to keep columns synchronous
-            st.rerun()
 
-# Side panel display for retrieved source text chunks
-with source_col:
-    st.markdown("### 🔍 Retrieved Sources")
-    
-    chunks = st.session_state.last_chunks
-    if not chunks:
-        st.info("Sources panel is empty. Submit a query in the Chat Room to retrieve relevant source chunks.")
+            with st.chat_message("assistant", avatar="🤖"):
+                answer = st.write_stream(token_gen)
+
+            if error_holder["detail"]:
+                st.error(error_holder["detail"])
+            else:
+                st.session_state.messages.append({
+                    "role": "assistant", "content": answer, "chunks": sources_holder["chunks"],
+                })
+                st.session_state.last_chunks = sources_holder["chunks"]
+
+                # Force rerun to keep columns synchronous
+                st.rerun()
+
+    # Side panel display for retrieved source text chunks
+    with source_col:
+        st.markdown("### 🔍 Retrieved Sources")
+
+        chunks = st.session_state.last_chunks
+        if not chunks:
+            st.info("Sources panel is empty. Submit a query in the Chat Room to retrieve relevant source chunks.")
+        else:
+            st.caption(f"Retrieved {len(chunks)} source chunks, reranked for this query:")
+
+            for idx, chunk in enumerate(chunks):
+                meta = chunk["metadata"]
+                distance = chunk.get("distance", 0.0)
+
+                # Label the similarity / relevance
+                rel_label = f"Distance: {distance:.4f}" if distance > 0 else "BM25 Match"
+
+                with st.expander(
+                    f"[{idx + 1}] {source_label(meta)} — Page {meta.get('page') or 'N/A'}",
+                    expanded=(idx == 0) # Expand only first one by default
+                ):
+                    st.markdown(f"""
+                    <div style="font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.5rem; display: flex; justify-content: space-between;">
+                        <span><strong>Source Type:</strong> {meta['form_type']}</span>
+                        <span><strong>Relevance:</strong> {rel_label}</span>
+                    </div>
+                    """, unsafe_allow_html=True)
+                    st.write(chunk["text"])
+
+                    # Check for doc url mapping
+                    if meta.get("doc_id"):
+                        # Quick display of details
+                        st.caption(f"Chunk ID: {chunk['id']}")
+
+with main_tab2:
+    st.markdown("### ⚖️ Comparative Analysis")
+    st.caption("Ask one question, answered independently and grounded for two companies side-by-side.")
+
+    comp_ticker_options = [c["ticker"] for c in get_companies()]
+
+    if len(comp_ticker_options) < 2:
+        st.info("Ingest documents for at least two companies (via the sidebar) to use comparative mode.")
     else:
-        st.caption(f"Retrieved {len(chunks)} source chunks, reranked for this query:")
-        
-        for idx, chunk in enumerate(chunks):
-            meta = chunk["metadata"]
-            distance = chunk.get("distance", 0.0)
-            
-            # Label the similarity / relevance
-            rel_label = f"Distance: {distance:.4f}" if distance > 0 else "BM25 Match"
-            
-            with st.expander(
-                f"[{idx + 1}] {meta['ticker']} {meta['year']} {meta['form_type']} — Page {meta.get('page', 'N/A')}", 
-                expanded=(idx == 0) # Expand only first one by default
-            ):
-                st.markdown(f"""
-                <div style="font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.5rem; display: flex; justify-content: space-between;">
-                    <span><strong>Source Type:</strong> {meta['form_type']}</span>
-                    <span><strong>Relevance:</strong> {rel_label}</span>
-                </div>
-                """, unsafe_allow_html=True)
-                st.write(chunk["text"])
-                
-                # Check for doc url mapping
-                if meta.get("doc_id"):
-                    # Quick display of details
-                    st.caption(f"Chunk ID: {chunk['id']}")
+        cc1, cc2, cc3, cc4, cc5 = st.columns(5)
+        with cc1:
+            comp_ticker_a = st.selectbox("Company A", comp_ticker_options, index=0, key="comp_ticker_a")
+        with cc2:
+            default_b_idx = 1 if len(comp_ticker_options) > 1 else 0
+            comp_ticker_b = st.selectbox("Company B", comp_ticker_options, index=default_b_idx, key="comp_ticker_b")
+        with cc3:
+            comp_form_sel = st.selectbox("Document Type", ["ALL", "10-K", "10-Q", "TRANSCRIPT"], key="comp_form")
+            comp_form = None if comp_form_sel == "ALL" else comp_form_sel
+        with cc4:
+            comp_year = st.number_input("Fiscal year", min_value=1900, max_value=9998, value=None, placeholder="Any year", key="comp_year")
+        with cc5:
+            comp_quarter = st.selectbox("Fiscal quarter", [None, 1, 2, 3, 4], format_func=lambda x: f"Q{x}" if x else "Any quarter", key="comp_quarter")
+
+        comp_query = st.text_input(
+            "Comparison question",
+            placeholder="e.g. What did management say about revenue growth guidance?",
+            key="comp_query_input"
+        )
+
+        same_ticker = comp_ticker_a == comp_ticker_b
+        if same_ticker:
+            st.warning("Choose two different companies to compare.")
+
+        if st.button("⚖️ Compare", use_container_width=True, disabled=same_ticker):
+            if not comp_query.strip():
+                st.warning("Enter a question to compare.")
+            else:
+                # Run both single-ticker streams concurrently in background threads
+                state = {}
+                threads = [
+                    threading.Thread(
+                        target=_comparative_stream_worker,
+                        args=("a", comp_query, comp_ticker_a, comp_form, comp_year, comp_quarter, state),
+                        daemon=True
+                    ),
+                    threading.Thread(
+                        target=_comparative_stream_worker,
+                        args=("b", comp_query, comp_ticker_b, comp_form, comp_year, comp_quarter, state),
+                        daemon=True
+                    ),
+                ]
+                for t in threads:
+                    t.start()
+
+                live_col_a, live_col_b = st.columns(2)
+                with live_col_a:
+                    st.markdown(f"#### {comp_ticker_a}")
+                    ph_a = st.empty()
+                with live_col_b:
+                    st.markdown(f"#### {comp_ticker_b}")
+                    ph_b = st.empty()
+
+                while not (state.get("a", {}).get("done") and state.get("b", {}).get("done")):
+                    ph_a.markdown((state.get("a", {}).get("text", "") or "_Thinking..._") + " ▌", unsafe_allow_html=True)
+                    ph_b.markdown((state.get("b", {}).get("text", "") or "_Thinking..._") + " ▌", unsafe_allow_html=True)
+                    time.sleep(0.05)
+
+                for t in threads:
+                    t.join()
+
+                # Persist the finished comparison so it survives reruns (e.g. sidebar actions, tab switches)
+                st.session_state.comp_result = {
+                    "query": comp_query,
+                    "ticker_a": comp_ticker_a,
+                    "text_a": state["a"]["text"],
+                    "chunks_a": state["a"]["chunks"],
+                    "error_a": state["a"]["error"],
+                    "ticker_b": comp_ticker_b,
+                    "text_b": state["b"]["text"],
+                    "chunks_b": state["b"]["chunks"],
+                    "error_b": state["b"]["error"],
+                }
+                st.rerun()
+
+    # Render the last completed comparison from session state
+    if "comp_result" in st.session_state:
+        res = st.session_state.comp_result
+        st.markdown("---")
+        st.markdown(f"**Q:** {res['query']}")
+
+        ans_col_a, ans_col_b = st.columns(2)
+        for col, key in ((ans_col_a, "a"), (ans_col_b, "b")):
+            with col:
+                chunks = res[f"chunks_{key}"]
+                st.markdown(f"#### {res[f'ticker_{key}']}")
+                if res[f"error_{key}"]:
+                    st.error(res[f"error_{key}"])
+                else:
+                    st.markdown(link_citations(res[f"text_{key}"], chunks) or "_No answer generated._")
+
+                with st.expander(f"🔍 {res[f'ticker_{key}']} Sources ({len(chunks)})"):
+                    if not chunks:
+                        st.caption("No source chunks retrieved.")
+                    for idx, chunk in enumerate(chunks):
+                        meta = chunk["metadata"]
+                        st.markdown(f"**[{idx + 1}] {source_label(meta)} — p. {meta.get('page') or 'N/A'}**")
+                        snippet = chunk["text"].strip()
+                        st.caption(snippet[:300] + ("..." if len(snippet) > 300 else ""))
+
+        if st.button("🧹 Clear Comparison", key="clear_comp"):
+            del st.session_state.comp_result
+            st.rerun()

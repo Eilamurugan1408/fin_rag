@@ -27,7 +27,7 @@ SQLITE_DB_PATH_ABS = Path(BASE_DIR / SQLITE_DB_PATH).resolve()
 CHROMA_DB_PATH_ABS = Path(BASE_DIR / CHROMA_DB_PATH).resolve()
 
 # Cache directory for SEC filings downloads to avoid hitting the SEC website repeatedly
-RAW_CACHE_DIR = Path(BASE_DIR / "data" / "raw_filings").resolve()
+RAW_CACHE_DIR = (BASE_DIR / os.getenv("RAW_CACHE_DIR", "./data/raw_filings")).resolve()
 
 # Create directories if they do not exist
 SQLITE_DB_PATH_ABS.parent.mkdir(parents=True, exist_ok=True)

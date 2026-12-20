@@ -38,14 +38,12 @@ def parse_pdf_filing(file_path: Path) -> str:
         text_parts = []
         with pdfplumber.open(file_path) as pdf:
             for page_num, page in enumerate(pdf.pages, start=1):
-                page_text = page.extract_text()
+                page_text = clean_extracted_text(page.extract_text() or "")
                 if page_text:
-                    # Append a page indicator to track pages during chunking/citation
-                    text_parts.append(f"\n--- PAGE {page_num} ---\n")
+                    text_parts.append(f"--- PAGE {page_num} ---")
                     text_parts.append(page_text)
-                    
-        full_text = "\n".join(text_parts)
-        return clean_extracted_text(full_text)
+
+        return "\n\n".join(text_parts)
     except Exception as e:
         logger.error(f"Error parsing PDF filing {file_path}: {e}")
         raise e

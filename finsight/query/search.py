@@ -1,8 +1,8 @@
 import logging
-import re
 from typing import List, Dict, Any, Optional
 from finsight.ingestion.embedder import get_embeddings
-from finsight.vector_db.client import query_similarity, get_all_chunks
+from finsight.database.keyword_index import search_keywords
+from finsight.vector_db.client import query_similarity
 from finsight.config import MOCK_MODE
 
 logger = logging.getLogger(__name__)
@@ -11,27 +11,29 @@ logger = logging.getLogger(__name__)
 _cross_encoder = None
 _cross_encoder_failed = False
 
-def tokenize_text(text: str) -> List[str]:
-    """Simple lowercase alphanumeric tokenizer."""
-    text = text.lower()
-    text = re.sub(r"[^a-z0-9\s]", " ", text)
-    return text.split()
-
 def search_filings(
     query: str,
     n_results: int = 8,
     ticker: Optional[str] = None,
     form_type: Optional[str] = None,
-    year: Optional[int] = None
+    year: Optional[int] = None,
+    fiscal_year: Optional[int] = None,
+    fiscal_quarter: Optional[int] = None,
+    excluded_document_ids: Optional[list[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Retrieves most relevant chunks using hybrid search (vector similarity + BM25 keyword search),
+    Retrieves most relevant chunks using hybrid search (vector similarity + SQLite FTS5 keyword search),
     merges them, and reranks them using a Cross-Encoder (or fallback score fusion reranker).
     """
     logger.info(f"Hybrid searching filings for query: '{query}' (ticker={ticker}, form={form_type}, year={year})")
     
     # We fetch more candidates than n_results to allow effective reranking
     candidate_limit = max(15, n_results * 2)
+    filters = {
+        "ticker": ticker, "form_type": form_type, "year": year,
+        "fiscal_year": fiscal_year, "fiscal_quarter": fiscal_quarter,
+        "excluded_document_ids": excluded_document_ids,
+    }
     
     # --- 1. Vector Similarity Search ---
     vector_candidates = []
@@ -42,48 +44,18 @@ def search_filings(
             vector_candidates = query_similarity(
                 query_embedding=query_vector,
                 n_results=candidate_limit,
-                ticker=ticker,
-                form_type=form_type,
-                year=year
+                **filters,
             )
     except Exception as e:
         logger.error(f"Vector similarity search failed: {e}")
         
-    # --- 2. BM25 Keyword Search ---
+    # --- 2. SQLite FTS5 Keyword Search ---
     bm25_candidates = []
-    all_filtered_chunks = get_all_chunks(ticker=ticker, form_type=form_type, year=year)
-    
-    if all_filtered_chunks:
-        try:
-            from rank_bm25 import BM25Okapi
-            
-            # Tokenize corpus and query
-            tokenized_corpus = [tokenize_text(c["text"]) for c in all_filtered_chunks]
-            tokenized_query = tokenize_text(query)
-            
-            # Build BM25 index on the fly
-            bm25 = BM25Okapi(tokenized_corpus)
-            bm25_scores = bm25.get_scores(tokenized_query)
-            
-            # Map scores to chunks
-            chunks_with_scores = []
-            for idx, chunk in enumerate(all_filtered_chunks):
-                score = float(bm25_scores[idx])
-                if score > 0:  # Only consider chunks with keyword matches
-                    # Make a copy and store score
-                    chunk_copy = dict(chunk)
-                    chunk_copy["bm25_score"] = score
-                    chunks_with_scores.append(chunk_copy)
-                    
-            # Sort by score descending and take top candidates
-            chunks_with_scores.sort(key=lambda x: x["bm25_score"], reverse=True)
-            bm25_candidates = chunks_with_scores[:candidate_limit]
-            
-        except ImportError:
-            logger.warning("rank_bm25 is not installed. Skipping BM25 keyword search.")
-        except Exception as e:
-            logger.error(f"BM25 keyword search failed: {e}")
-            
+    try:
+        bm25_candidates = search_keywords(query, n_results=candidate_limit, **filters)
+    except Exception as e:
+        logger.error(f"Keyword search failed: {e}")
+
     # --- 3. Merge Candidates ---
     merged_map = {}
     

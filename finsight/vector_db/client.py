@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterator
 import chromadb
 from typing import List, Dict, Any, Optional
 from finsight.config import CHROMA_DB_PATH_ABS
@@ -46,7 +47,12 @@ def upsert_chunks(chunks: List[Dict[str, Any]], embeddings: List[List[float]]):
             "form_type": chunk["form_type"],
             "year": chunk["year"],
             "chunk_index": chunk["chunk_index"],
-            "page": chunk["page"]
+            "pdf_page": chunk["page"],
+            **{
+                key: chunk[key]
+                for key in ("accession_number", "filing_date", "report_date", "fiscal_year", "fiscal_quarter")
+                if key in chunk
+            },
         })
         
     logger.info(f"Upserting {len(ids)} documents into ChromaDB...")
@@ -58,12 +64,65 @@ def upsert_chunks(chunks: List[Dict[str, Any]], embeddings: List[List[float]]):
     )
     logger.info("ChromaDB upsert complete.")
 
+
+def replace_document_chunks(doc_id: str, chunks: List[Dict[str, Any]], embeddings: List[List[float]]):
+    """Index the new passages, then remove obsolete chunks left by an earlier ingestion."""
+    upsert_chunks(chunks, embeddings)
+    collection = get_collection()
+    indexed_ids = collection.get(where={"doc_id": doc_id}, include=[])["ids"]
+    current_ids = {chunk["id"] for chunk in chunks}
+    obsolete_ids = [chunk_id for chunk_id in indexed_ids if chunk_id not in current_ids]
+    if obsolete_ids:
+        collection.delete(ids=obsolete_ids)
+
+
+def _source_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
+    """Expose page numbers from page-bounded indexing and suppress legacy guesses."""
+    source = dict(metadata)
+    source["page"] = source.pop("pdf_page", 0)
+    return source
+
+
+def get_chunk(chunk_id: str) -> Optional[Dict[str, Any]]:
+    """Look up one indexed passage by its exact chunk ID."""
+    result = get_collection().get(ids=[chunk_id])
+    if not result["ids"]:
+        return None
+    return {
+        "id": result["ids"][0],
+        "text": result["documents"][0],
+        "metadata": _source_metadata(result["metadatas"][0]),
+    }
+
+
+def _chunk_filter(ticker, form_type, year, fiscal_year, fiscal_quarter, excluded_document_ids) -> Dict[str, Any]:
+    filters = [
+        {key: value}
+        for key, value in (
+            ("ticker", ticker.upper() if ticker else None),
+            ("form_type", form_type.upper() if form_type else None),
+            ("year", int(year) if year is not None else None),
+            ("fiscal_year", fiscal_year),
+            ("fiscal_quarter", fiscal_quarter),
+        )
+        if value is not None
+    ]
+    if excluded_document_ids:
+        filters.append({"doc_id": {"$nin": excluded_document_ids}})
+    if len(filters) > 1:
+        return {"$and": filters}
+    return filters[0] if filters else {}
+
+
 def query_similarity(
     query_embedding: List[float],
     n_results: int = 8,
     ticker: Optional[str] = None,
     form_type: Optional[str] = None,
-    year: Optional[int] = None
+    year: Optional[int] = None,
+    fiscal_year: Optional[int] = None,
+    fiscal_quarter: Optional[int] = None,
+    excluded_document_ids: Optional[list[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Performs similarity search in ChromaDB with optional metadata filtering.
@@ -71,21 +130,7 @@ def query_similarity(
     """
     collection = get_collection()
     
-    # Build filter clause
-    where_clause = {}
-    filters = []
-    
-    if ticker:
-        filters.append({"ticker": ticker.upper()})
-    if form_type:
-        filters.append({"form_type": form_type.upper()})
-    if year:
-        filters.append({"year": int(year)})
-        
-    if len(filters) == 1:
-        where_clause = filters[0]
-    elif len(filters) > 1:
-        where_clause = {"$and": filters}
+    where_clause = _chunk_filter(ticker, form_type, year, fiscal_year, fiscal_quarter, excluded_document_ids)
         
     logger.info(f"Querying ChromaDB for nearest {n_results} chunks. Filters: {where_clause}")
     
@@ -113,7 +158,7 @@ def query_similarity(
             "id": ids[i],
             "text": documents[i],
             "distance": distances[i],
-            "metadata": metadatas[i]
+            "metadata": _source_metadata(metadatas[i])
         })
         
     return formatted_results
@@ -122,7 +167,10 @@ def query_similarity(
 def get_all_chunks(
     ticker: Optional[str] = None,
     form_type: Optional[str] = None,
-    year: Optional[int] = None
+    year: Optional[int] = None,
+    fiscal_year: Optional[int] = None,
+    fiscal_quarter: Optional[int] = None,
+    excluded_document_ids: Optional[list[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Retrieves all chunks matching the optional metadata filters from ChromaDB.
@@ -130,21 +178,7 @@ def get_all_chunks(
     """
     collection = get_collection()
     
-    # Build filter clause
-    where_clause = {}
-    filters = []
-    
-    if ticker:
-        filters.append({"ticker": ticker.upper()})
-    if form_type:
-        filters.append({"form_type": form_type.upper()})
-    if year:
-        filters.append({"year": int(year)})
-        
-    if len(filters) == 1:
-        where_clause = filters[0]
-    elif len(filters) > 1:
-        where_clause = {"$and": filters}
+    where_clause = _chunk_filter(ticker, form_type, year, fiscal_year, fiscal_quarter, excluded_document_ids)
         
     logger.info(f"Retrieving all chunks from ChromaDB. Filters: {where_clause}")
     
@@ -152,23 +186,32 @@ def get_all_chunks(
     if where_clause:
         query_args["where"] = where_clause
         
-    results = collection.get(**query_args)
-    
-    formatted_results = []
-    if not results or not results["ids"] or len(results["ids"]) == 0:
-        return formatted_results
-        
-    ids = results["ids"]
-    documents = results["documents"]
-    metadatas = results["metadatas"]
-    
-    for i in range(len(ids)):
-        formatted_results.append({
-            "id": ids[i],
-            "text": documents[i],
-            "distance": 0.0,  # Standardize structure, distance is 0.0 for non-vector retrieval
-            "metadata": metadatas[i]
-        })
-        
-    return formatted_results
+    return list(_stored_chunks(collection.get(**query_args)))
+
+
+def _stored_chunks(results) -> Iterator[Dict[str, Any]]:
+    for index, chunk_id in enumerate(results["ids"]):
+        yield {
+            "id": chunk_id,
+            "text": results["documents"][index],
+            "distance": 0.0,
+            "metadata": _source_metadata(results["metadatas"][index]),
+        }
+
+
+def iter_document_chunks(doc_ids: list[str], batch_size: int = 500) -> Iterator[Dict[str, Any]]:
+    """Stream stored passages for catalog documents during a keyword index migration."""
+    if not doc_ids:
+        return
+    collection = get_collection()
+    offset = 0
+    while True:
+        results = collection.get(
+            where={"doc_id": {"$in": doc_ids}}, include=["documents", "metadatas"],
+            limit=batch_size, offset=offset,
+        )
+        yield from _stored_chunks(results)
+        if len(results["ids"]) < batch_size:
+            return
+        offset += batch_size
 
